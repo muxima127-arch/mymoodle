@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,12 +28,8 @@ def course_dir_name(course: dict) -> str:
 
 
 def course_dir_names(courses: list[dict]) -> dict[int, str]:
-    """Nome de pasta por curso; se dois cursos dão o mesmo nome, acrescenta o ID Moodle."""
-    names = {c["id"]: course_dir_name(c) for c in courses}
-    count: dict[str, int] = {}
-    for n in names.values():
-        count[n] = count.get(n, 0) + 1
-    return {i: (f"{n} ({i})" if count[n] > 1 else n) for i, n in names.items()}
+    """Nome de pasta por curso. Cursos com o mesmo nome (turmas, anos) fundem-se na mesma pasta."""
+    return {c["id"]: course_dir_name(c) for c in courses}
 
 
 def section_dir_name(index: int, section: dict) -> str:
@@ -69,13 +67,18 @@ class Plan:
 
 
 def build_plan(
-    client: MoodleClient, courses: list[dict], dest: Path, *, max_bytes: int | None = None
+    client: MoodleClient,
+    courses: list[dict],
+    dest: Path,
+    *,
+    max_bytes: int | None = None,
+    assume: dict[Path, int] | None = None,
 ) -> tuple[Plan, dict[int, list[dict]]]:
     plan = Plan()
     all_contents: dict[int, list[dict]] = {}
     dest_resolved = dest.resolve()
     names = course_dir_names(courses)
-    used: set[Path] = set()
+    used: dict[Path, tuple[int, int]] = {}
     for course in courses:
         try:
             contents = client.contents(course["id"])
@@ -98,12 +101,19 @@ def build_plan(
             )
             if dest_resolved not in target.resolve().parents:
                 continue  # nunca escrever fora do destino
+            size = int(item.get("filesize") or 0)
             n = 2
-            while target in used:  # mesmo nome na mesma pasta: não sobrepor
+            duplicate = False
+            while target in used:
+                prev_size, prev_course = used[target]
+                if prev_size == size and prev_course != course["id"]:
+                    duplicate = True  # mesmo ficheiro vindo de outra turma da mesma disciplina
+                    break
                 target = target.with_name(f"{item_stem(item)} ({n}){Path(item.get('filename', '')).suffix}")
                 n += 1
-            used.add(target)
-            size = int(item.get("filesize") or 0)
+            if duplicate:
+                continue
+            used[target] = (size, course["id"])
             pf = PlannedFile(
                 course=cdir,
                 section=section_dir_name(idx, section),
@@ -115,6 +125,8 @@ def build_plan(
             )
             if max_bytes is not None and size > max_bytes:
                 pf.status = "grande"
+            elif assume and assume.get(target) == size:
+                pf.status = "existe"  # vai existir depois de arrumar as pastas antigas
             elif target.exists():
                 same = target.stat().st_size == size
                 pf.status = "existe" if same else "atualizar"
@@ -145,6 +157,79 @@ def write_index(
     path = cdir / "_indice.md"
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
+
+
+def write_group_index(dest: Path, dirname: str, courses: list[dict], plan: Plan) -> Path:
+    """Um `_indice.md` por pasta de disciplina, com todas as turmas/anos Moodle fundidos."""
+    cdir = dest / dirname
+    cdir.mkdir(parents=True, exist_ok=True)
+    lines = [f"# {dirname}", "", "Cursos Moodle fundidos nesta pasta:"]
+    lines += [f"- {c.get('fullname', c['id'])} (ID {c['id']})" for c in courses]
+    lines.append("")
+    sections = sorted({f.section for f in plan.files if f.course == dirname}
+                      | {s for c, s, _n, _u in plan.links if c == dirname})
+    for sdir in sections:
+        lines.append(f"## {sdir}")
+        for f in sorted((f for f in plan.files if f.course == dirname and f.section == sdir),
+                        key=lambda f: str(f.path)):
+            lines.append(f"- {f.module or f.path.name}: `{f.path.relative_to(cdir)}`")
+        for c, s, name, url in dict.fromkeys(plan.links):
+            if c == dirname and s == sdir:
+                lines.append(f"- {name}: {url}")
+        lines.append("")
+    path = cdir / "_indice.md"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
+_LEGACY = re.compile(r"^(?P<name>.+) \((?P<id>\d+)\)$")
+
+
+@dataclass
+class Migration:
+    old_dirs: list[Path] = field(default_factory=list)
+    moves: list[tuple[Path, Path]] = field(default_factory=list)  # origem, destino
+    duplicates: int = 0  # ficheiros iguais (nome e tamanho) que já existem no destino
+
+
+def plan_migration(dest: Path, course_ids: set[int]) -> Migration:
+    """Pastas antigas 'Nome (ID)' cujo ID é um curso do utilizador: funde-as em 'Nome'."""
+    mig = Migration()
+    if not dest.is_dir():
+        return mig
+    taken: dict[Path, int] = {}
+    for old in sorted(p for p in dest.iterdir() if p.is_dir()):
+        m = _LEGACY.match(old.name)
+        if not m or int(m["id"]) not in course_ids:
+            continue
+        mig.old_dirs.append(old)
+        for src in sorted(p for p in old.rglob("*") if p.is_file() and p.name != "_indice.md"):
+            target = dest / m["name"] / src.relative_to(old)
+            size = src.stat().st_size
+            if target.exists() and target.stat().st_size == size or taken.get(target) == size:
+                mig.duplicates += 1
+                continue
+            n = 2
+            while target.exists() or target in taken:
+                target = target.with_name(f"{target.stem} ({n}){target.suffix}")
+                n += 1
+            taken[target] = size
+            mig.moves.append((src, target))
+    return mig
+
+
+def apply_migration(mig: Migration) -> list[Path]:
+    """Move os ficheiros únicos e manda as pastas antigas para o Lixo (reversível). Devolve as que não foi possível pôr no Lixo."""
+    for src, target in mig.moves:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(target))
+    left: list[Path] = []
+    for old in mig.old_dirs:
+        try:
+            subprocess.run(["trash", str(old)], check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError):
+            left.append(old)
+    return left
 
 
 def item_stem(item: dict) -> str:

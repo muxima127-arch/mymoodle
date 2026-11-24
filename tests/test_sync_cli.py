@@ -130,7 +130,7 @@ def test_cli_notifications_denied_is_normal(env):
     assert r.exit_code == 2 and "permissão" in r.output
 
 
-def test_course_names_are_cleaned_and_deduplicated():
+def test_course_names_are_cleaned_and_merged():
     from mymoodle.sync import course_dir_names
 
     full = "Análise Matemática I [Engenharia Civil (ULP)] - 2026"
@@ -139,7 +139,7 @@ def test_course_names_are_cleaned_and_deduplicated():
     c = {"id": 3, "fullname": "Bases de Dados [Engenharia Informática (ULP)] - 2026"}
     names = course_dir_names([a, b, c])
     assert names[3] == "Bases de Dados"
-    assert names[1] == "Análise Matemática I (1)" and names[2] == "Análise Matemática I (2)"
+    assert names[1] == names[2] == "Análise Matemática I"
 
 
 def test_same_filename_in_same_section_is_not_overwritten(tmp_path):
@@ -148,3 +148,57 @@ def test_same_filename_in_same_section_is_not_overwritten(tmp_path):
     c = MoodleClient(BASE, "T", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=contents)))
     plan, _ = build_plan(c, [{"id": 1, "fullname": "X"}], tmp_path)
     assert sorted(f.path.name for f in plan.files) == ["a (2).pdf", "a.pdf"]
+
+
+def _course_client(files_by_course):
+    def handler(request):
+        cid = int(request.url.params.get("courseid") or dict(p.split("=") for p in request.content.decode().split("&"))["courseid"])
+        return httpx.Response(200, json=files_by_course[cid])
+    return MoodleClient(BASE, "T", transport=httpx.MockTransport(handler))
+
+
+def _sec(filename, size):
+    f = {"type": "file", "filename": filename, "filepath": "/", "filesize": size, "fileurl": f"{BASE}/{filename}/{size}"}
+    return [{"name": "Aulas", "modules": [{"name": "m", "contents": [f]}]}]
+
+
+def test_same_subject_courses_merge_and_identical_files_dedupe(tmp_path):
+    data = {1: _sec("a.pdf", 10) + _sec("b.pdf", 5), 2: _sec("a.pdf", 10) + _sec("c.pdf", 7)}
+    c = _course_client(data)
+    full = "Análise Matemática I [Curso {}] - 2026"
+    rows = [{"id": 1, "fullname": full.format("A")}, {"id": 2, "fullname": full.format("B")}]
+    plan, _ = build_plan(c, rows, tmp_path)
+    names = sorted(f.path.name for f in plan.files)
+    assert names == ["a.pdf", "b.pdf", "c.pdf"]
+    assert {f.course for f in plan.files} == {"Análise Matemática I"}
+
+
+def test_same_name_different_size_across_courses_keeps_both(tmp_path):
+    c = _course_client({1: _sec("a.pdf", 10), 2: _sec("a.pdf", 99)})
+    rows = [{"id": 1, "fullname": "X [A] - 2026"}, {"id": 2, "fullname": "X [B] - 2026"}]
+    plan, _ = build_plan(c, rows, tmp_path)
+    assert sorted(f.path.name for f in plan.files) == ["a (2).pdf", "a.pdf"]
+
+
+def test_migration_merges_legacy_id_folders(tmp_path):
+    from mymoodle.sync import apply_migration, plan_migration
+
+    (tmp_path / "Mat (1)" / "01 - Aulas").mkdir(parents=True)
+    (tmp_path / "Mat (2)" / "01 - Aulas").mkdir(parents=True)
+    (tmp_path / "Outra (abc)").mkdir()
+    (tmp_path / "Mat (1)" / "01 - Aulas" / "a.pdf").write_bytes(b"x" * 10)
+    (tmp_path / "Mat (2)" / "01 - Aulas" / "a.pdf").write_bytes(b"x" * 10)  # igual
+    (tmp_path / "Mat (2)" / "01 - Aulas" / "b.pdf").write_bytes(b"y" * 3)
+    (tmp_path / "Mat (2)" / "_indice.md").write_text("velho")
+    mig = plan_migration(tmp_path, {1, 2})
+    assert len(mig.old_dirs) == 2 and mig.duplicates == 1 and len(mig.moves) == 2
+    for src, _dst in mig.moves:
+        assert src.exists()
+    import mymoodle.sync as sync_mod
+
+    calls = []
+    sync_mod.subprocess.run = lambda cmd, **kw: calls.append(cmd)
+    assert apply_migration(mig) == []
+    assert (tmp_path / "Mat" / "01 - Aulas" / "a.pdf").stat().st_size == 10
+    assert (tmp_path / "Mat" / "01 - Aulas" / "b.pdf").exists()
+    assert len(calls) == 2 and (tmp_path / "Outra (abc)").exists()

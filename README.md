@@ -48,6 +48,7 @@ mymoodle files <id>             lista ficheiros; só descarrega com --download
 mymoodle notifications          message_popup_get_popup_notifications, se estiver aberta
 mymoodle set-dest <pasta>       pasta do sync (por defeito ~/Documents/Faculdade-Moodle)
 mymoodle sync                   descarrega tudo organizado
+mymoodle update                 tudo de uma vez: todos os cursos, fundidos por disciplina, sem perguntas
 ```
 
 ## Organizar as disciplinas: `sync`
@@ -55,6 +56,7 @@ mymoodle sync                   descarrega tudo organizado
 ```bash
 mymoodle sync --dry-run   # mostra o plano, não escreve nada
 mymoodle sync             # pede confirmação; --yes dispensa
+mymoodle update           # sync --all --yes + arruma pastas antigas 'Nome (ID)'
 ```
 
 Resultado:

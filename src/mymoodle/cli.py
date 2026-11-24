@@ -11,7 +11,16 @@ import typer
 from . import config
 from .client import MoodleClient, iter_files, login_with_password
 from .errors import MoodleError
-from .sync import build_plan, course_dir_names, human, slug, write_index
+from .sync import (
+    apply_migration,
+    build_plan,
+    course_dir_names,
+    human,
+    plan_migration,
+    slug,
+    write_group_index,
+    write_index,
+)
 
 app = typer.Typer(help=__doc__, no_args_is_help=True, add_completion=False)
 auth_app = typer.Typer(help="Guardar ou apagar as credenciais.", no_args_is_help=True)
@@ -200,28 +209,43 @@ def _run_downloads(c: MoodleClient, plan) -> None:
     typer.echo(f"{ok}/{len(todo)} descarregados.")
 
 
-@app.command()
-def sync(
-    course_ids: list[int] = typer.Option(None, "--course", help="Só estas disciplinas (repetível)."),
-    all_: bool = typer.Option(False, "--all", help="Incluir cursos já terminados."),
-    dest: Path = typer.Option(None, help="Pasta de destino (por defeito a da config)."),
-    max_mb: int = typer.Option(200, help="Ignora ficheiros maiores que isto."),
-    yes: bool = typer.Option(False, "--yes", help="Não pedir confirmação."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Só mostra o plano."),
+def _sync(
+    course_ids: list[int] | None,
+    all_: bool,
+    dest: Path | None,
+    max_mb: int,
+    yes: bool,
+    dry_run: bool,
+    migrate: bool,
 ) -> None:
-    """Descarrega os ficheiros de todas as disciplinas para dest/<disciplina>/<secção>/ + _indice.md."""
     target = (dest or config.dest_dir()).expanduser()
     try:
         with _client() as c:
             rows = c.courses(c.site_info()["userid"])
             rows = [r for r in rows if r["id"] in course_ids] if course_ids else _active(rows, all_)
-            plan, contents = build_plan(c, rows, target, max_bytes=max_mb * 1024 * 1024)
+            mig = plan_migration(target, {r["id"] for r in rows}) if migrate else None
+            if mig and mig.old_dirs:
+                typer.echo(
+                    f"Arrumar pastas antigas: {len(mig.old_dirs)} pastas 'Nome (ID)' fundidas, "
+                    f"{len(mig.moves)} ficheiros a mover, {mig.duplicates} repetidos, "
+                    "pastas antigas vão para o Lixo."
+                )
+                if not dry_run:
+                    left = apply_migration(mig)
+                    for p in left:
+                        typer.secho(f"  não consegui pôr no Lixo: {p}", fg=typer.colors.YELLOW, err=True)
+            assume = {dst: src.stat().st_size for src, dst in mig.moves if src.exists()} if mig else None
+            plan, contents = build_plan(
+                c, rows, target, max_bytes=max_mb * 1024 * 1024, assume=assume
+            )
             todo = plan.to_download()
             skipped = sum(1 for f in plan.files if f.status == "existe")
             big = [f for f in plan.files if f.status == "grande"]
+            folders = len(set(course_dir_names(rows).values()))
             typer.echo(
-                f"{len(rows)} disciplinas, {len(plan.files)} ficheiros: {len(todo)} a descarregar "
-                f"({human(plan.bytes_to_download)}), {skipped} já existem, {len(big)} acima de {max_mb} MB."
+                f"{len(rows)} cursos Moodle fundidos em {folders} disciplinas, {len(plan.files)} ficheiros: "
+                f"{len(todo)} a descarregar ({human(plan.bytes_to_download)}), {skipped} já existem, "
+                f"{len(big)} acima de {max_mb} MB."
             )
             typer.echo(f"Destino: {target}")
             if dry_run:
@@ -232,11 +256,40 @@ def sync(
                 raise typer.Exit(1)
             _run_downloads(c, plan)
             names = course_dir_names(rows)
+            groups: dict[str, list[dict]] = {}
             for r in rows:
-                write_index(target, r, contents[r["id"]], plan, names[r["id"]])
+                groups.setdefault(names[r["id"]], []).append(r)
+            for dirname, group in groups.items():
+                write_group_index(target, dirname, group, plan)
             typer.echo("Índices _indice.md atualizados.")
     except MoodleError as e:
         _fail(e)
+
+
+@app.command()
+def sync(
+    course_ids: list[int] = typer.Option(None, "--course", help="Só estas disciplinas (repetível)."),
+    all_: bool = typer.Option(False, "--all", help="Incluir cursos já terminados."),
+    dest: Path = typer.Option(None, help="Pasta de destino (por defeito a da config)."),
+    max_mb: int = typer.Option(200, help="Ignora ficheiros maiores que isto."),
+    yes: bool = typer.Option(False, "--yes", help="Não pedir confirmação."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Só mostra o plano."),
+) -> None:
+    """Descarrega os ficheiros para dest/<disciplina>/<secção>/ + _indice.md (turmas com o mesmo nome fundidas)."""
+    _sync(course_ids, all_, dest, max_mb, yes, dry_run, migrate=False)
+
+
+@app.command()
+def update(
+    dest: Path = typer.Option(None, help="Pasta de destino (por defeito a da config)."),
+    max_mb: int = typer.Option(200, help="Ignora ficheiros maiores que isto."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Só mostra o plano."),
+) -> None:
+    """Tudo de uma vez: todos os cursos (incl. terminados), fundidos por disciplina, sem perguntas.
+
+    Funde também as pastas antigas 'Nome (ID)' (as originais vão para o Lixo, reversível).
+    """
+    _sync(None, True, dest, max_mb, True, dry_run, migrate=True)
 
 
 @app.command("set-dest")
