@@ -79,6 +79,7 @@ def build_plan(
     dest_resolved = dest.resolve()
     names = course_dir_names(courses)
     used: dict[Path, tuple[int, int]] = {}
+    seen: dict[tuple[str, str, int], tuple[int, Path]] = {}  # (disciplina, nome, tamanho) -> (curso, pasta)
     for course in courses:
         try:
             contents = client.contents(course["id"])
@@ -102,12 +103,14 @@ def build_plan(
             if dest_resolved not in target.resolve().parents:
                 continue  # nunca escrever fora do destino
             size = int(item.get("filesize") or 0)
+            key = (cdir, slug(item.get("filename", "ficheiro"), 120), size)
+            if seen.setdefault(key, (course["id"], target.parent)) != (course["id"], target.parent):
+                continue  # mesmo nome e tamanho já planeado noutra turma ou noutra secção
             n = 2
             duplicate = False
             while target in used:
-                prev_size, prev_course = used[target]
-                if prev_size == size and prev_course != course["id"]:
-                    duplicate = True  # mesmo ficheiro vindo de outra turma da mesma disciplina
+                if used[target][0] == size:
+                    duplicate = True  # mesmo nome e tamanho no mesmo sítio: é o mesmo ficheiro
                     break
                 target = target.with_name(f"{item_stem(item)} ({n}){Path(item.get('filename', '')).suffix}")
                 n += 1

@@ -144,7 +144,8 @@ def test_course_names_are_cleaned_and_merged():
 
 def test_same_filename_in_same_section_is_not_overwritten(tmp_path):
     dup = {"type": "file", "filename": "a.pdf", "filepath": "/", "filesize": 1, "fileurl": f"{BASE}/x"}
-    contents = [{"name": "S", "modules": [{"name": "m", "contents": [dup, dict(dup)]}]}]
+    other = dict(dup, filesize=2)
+    contents = [{"name": "S", "modules": [{"name": "m", "contents": [dup, other]}]}]
     c = MoodleClient(BASE, "T", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=contents)))
     plan, _ = build_plan(c, [{"id": 1, "fullname": "X"}], tmp_path)
     assert sorted(f.path.name for f in plan.files) == ["a (2).pdf", "a.pdf"]
@@ -202,3 +203,22 @@ def test_migration_merges_legacy_id_folders(tmp_path):
     assert (tmp_path / "Mat" / "01 - Aulas" / "a.pdf").stat().st_size == 10
     assert (tmp_path / "Mat" / "01 - Aulas" / "b.pdf").exists()
     assert len(calls) == 2 and (tmp_path / "Outra (abc)").exists()
+
+
+def test_same_file_in_different_sections_of_merged_courses_is_planned_once(tmp_path):
+    def sec(name):
+        f = {"type": "file", "filename": "a.pdf", "filepath": "/", "filesize": 10, "fileurl": f"{BASE}/a"}
+        return [{"name": name, "modules": [{"name": "m", "contents": [f]}]}]
+
+    c = _course_client({1: sec("Semana 1"), 2: sec("Semana 5")})
+    rows = [{"id": 1, "fullname": "X [A] - 2026"}, {"id": 2, "fullname": "X [B] - 2026"}]
+    plan, _ = build_plan(c, rows, tmp_path)
+    assert len(plan.files) == 1
+
+
+def test_identical_file_listed_twice_in_same_place_is_planned_once(tmp_path):
+    dup = {"type": "file", "filename": "a.pdf", "filepath": "/", "filesize": 1, "fileurl": f"{BASE}/x"}
+    contents = [{"name": "S", "modules": [{"name": "m", "contents": [dup, dict(dup)]}]}]
+    c = MoodleClient(BASE, "T", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=contents)))
+    plan, _ = build_plan(c, [{"id": 1, "fullname": "X"}], tmp_path)
+    assert [f.path.name for f in plan.files] == ["a.pdf"]
